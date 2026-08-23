@@ -67,36 +67,15 @@ def save_knowledge(title: str, body: str, embedding: Optional[list[float]] = Non
 
 def search_knowledge(query_embedding: list[float], guild_id: Optional[str] = None,
                      top_k: int = 5) -> list[dict]:
-    """Semantic search knowledge bằng cosine distance (pgvector)."""
-    def _q(client):
-        # pgvector: dùng <-> (cosine) hoặc <=> (l2). Ở đây cosine distance.
-        sql = (
-            "select id, title, body, 1 - (embedding <=> :q) as score "
-            "from knowledge where embedding is not null"
-        )
-        params: dict = {"q": query_embedding}
-        if guild_id:
-            sql += " and (guild_id = :gid or guild_id is null)"
-            params["gid"] = guild_id
-        sql += " order by embedding <=> :q limit :k"
-        params["k"] = top_k
-        return client.rpc if False else None  # placeholder, dùng execute bên dưới
+    """Semantic search knowledge qua Postgres function match_knowledge (cosine).
 
-    # Dùng execute() linh hoạt hơn cho SQL động + vector param
+    Trả list [{id, title, body, similarity}] — similarity 0..1 (càng cao càng khớp).
+    """
     def _builder(client):
-        from supabase import Client
-        # client đã là Client; chạy SQL thô qua execute
-        sql = (
-            "select id, title, body, 1 - (embedding <=> :q) as score "
-            "from knowledge where embedding is not null"
-        )
-        params: dict = {"q": query_embedding}
-        if guild_id:
-            sql += " and (guild_id = :gid or guild_id is null)"
-            params["gid"] = guild_id
-        sql += " order by embedding <=> :q limit :k"
-        params["k"] = top_k
-        return client.sql(sql).params(**params)
+        return client.rpc("match_knowledge", {
+            "query_embedding": query_embedding,
+            "max_rows": top_k,
+        })
 
     data, err = execute(_builder)
     if err:

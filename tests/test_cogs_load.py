@@ -18,6 +18,8 @@ EXTENSIONS = [
     "cogs.learning",
     "cogs.item_albion",
     "cogs.wiki",
+    "cogs.member_tracker",
+    "cogs.weekly_report",
 ]
 
 

@@ -10,6 +10,7 @@ import ipaddress
 import socket
 import time
 import unicodedata
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 try:
     from duckduckgo_search import DDGS
@@ -24,6 +25,9 @@ from core.config import DATA_DIR, STORAGE_DIR, GEMINI_API_KEY, OPENROUTER_API_KE
 from core.permissions import is_officer
 from core.storage import load_json, save_json
 from core.database import execute
+from core.member_store import save_exchange, get_profile, get_conversation
+from core.memory_store import search_knowledge, get_memories
+from core.gemini_embed import embed_text_sync
 from core.data.albion_item import format_item_compact, format_item_full, search_items
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -50,6 +54,10 @@ _SUMMARY_PENDING_MAX = 256  # chặn `_summary_pending` tăng vô hạn
 LIBRARY_SCAN_MAX_DOCS = 500  # tối đa tài liệu 1 lần `/aimodel library_scan` (chống bung RAM)
 LIBRARY_SCAN_MAX_OCR = 40    # tối đa ảnh OCR 1 lần quét (mỗi ảnh = base64 + gọi API)
 
+# Rate-limit per-user: max RATE_LIMIT_MAX câu trong RATE_LIMIT_WINDOW giây (officer exempt)
+RATE_LIMIT_MAX = 10
+RATE_LIMIT_WINDOW = 300
+
 
 def _is_public_url(url: str) -> bool:
     """Chặn SSRF: chỉ cho fetch URL http/https trỏ tới IP public (không private/loopback/link-local)."""
@@ -73,7 +81,59 @@ class ChatAI(commands.Cog):
         self._summary_pending = {}  # key(channel|since_hours) -> ts debounce — có TTL + cap (chống tăng vô hạn)
         self._scan_ocr_count = 0  # đếm ảnh OCR trong 1 lần quét thư viện (chống bung RAM)
         self._http_session = None  # shared aiohttp session (tạo khi bot ready)
+        self._user_ask_times = {}  # uid -> deque timestamps (rate-limit per-user)
+        self.stats = self._load_stats()
         self._reload_config()
+
+    # ── THỐNG KÊ AI (/aistats) — lưu Storage JSON, sống qua restart ──
+    @staticmethod
+    def _load_stats() -> dict:
+        data = load_json("tnc_ai_stats_v1", dict)
+        if not isinstance(data, dict):
+            data = {}
+        data.setdefault("replies", 0)
+        data.setdefault("errors", 0)
+        data.setdefault("providers", {})
+        data.setdefault("tools", {})
+        data.setdefault("users", {})
+        return data
+
+    def _save_stats(self):
+        try:
+            save_json(self.stats, "tnc_ai_stats_v1")
+        except Exception as e:
+            print(f"[stats] Lỗi lưu stats: {e}")
+
+    def _bump_stat(self, key: str, subkey: str | None = None, n: int = 1):
+        try:
+            if subkey is None:
+                self.stats[key] = self.stats.get(key, 0) + n
+            else:
+                bucket = self.stats.setdefault(key, {})
+                if isinstance(bucket, dict):
+                    bucket[subkey] = bucket.get(subkey, 0) + n
+                    # cap: không để dict users/tools phình vô hạn
+                    if len(bucket) > 500:
+                        top = sorted(bucket.items(), key=lambda x: -x[1])[:200]
+                        self.stats[key] = dict(top)
+            self._save_stats()
+        except Exception:
+            pass
+
+    def _is_rate_limited(self, uid: str) -> bool:
+        """True nếu user đã hỏi >= RATE_LIMIT_MAX câu trong RATE_LIMIT_WINDOW giây."""
+        import collections as _c
+        now = time.time()
+        dq = self._user_ask_times.get(uid)
+        if dq is None:
+            dq = _c.deque(maxlen=RATE_LIMIT_MAX)
+            self._user_ask_times[uid] = dq
+        while dq and (now - dq[0]) > RATE_LIMIT_WINDOW:
+            dq.popleft()
+        if len(dq) >= RATE_LIMIT_MAX:
+            return True
+        dq.append(now)
+        return False
 
     async def _get_http_session(self):
         """Trả về shared aiohttp session, tạo mới nếu chưa có hoặc đã đóng."""
@@ -286,6 +346,48 @@ class ChatAI(commands.Cog):
                         await interaction.followup.send(f"❌ Không thể kiểm tra số dư. Lỗi từ máy chủ API: HTTP {resp.status}")
         except Exception as e:
             await interaction.followup.send(f"❌ Có lỗi xảy ra khi kiểm tra số dư: {e}")
+
+    @aimodel_group.command(name="stats", description="Thống kê hoạt động của AI (số câu trả lời, provider, tool, lỗi)")
+    @app_commands.default_permissions(manage_guild=True)
+    async def aimodel_stats(self, interaction: discord.Interaction):
+        if not is_officer(interaction.user):
+            await interaction.response.send_message("❌ Chỉ Ban quản trị mới được dùng lệnh này.", ephemeral=True)
+            return
+        s = self._load_stats()
+        msg = "📊 **THỐNG KÊ HOẠT ĐỘNG AI**\n"
+        msg += f"- 💬 Tổng câu trả lời: **{s.get('replies', 0)}**\n"
+        providers = s.get("providers", {})
+        if providers:
+            top = sorted(providers.items(), key=lambda x: -x[1])[:5]
+            msg += "- 🧠 Theo provider:\n" + "\n".join(
+                f"   • `{k}`: {v} lần" for k, v in top) + "\n"
+        tools = s.get("tools", {})
+        if tools:
+            msg += "- 🛠️ Tool calls: " + ", ".join(
+                f"`{k}` x{v}" for k, v in sorted(tools.items(), key=lambda x: -x[1])) + "\n"
+        users = s.get("users", {})
+        if users:
+            top_users = sorted(users.items(), key=lambda x: -x[1])[:5]
+            names = []
+            for uid, cnt in top_users:
+                m = interaction.guild.get_member(int(uid)) if interaction.guild else None
+                names.append(f"{m.display_name if m else 'ID ' + uid}: {cnt}")
+            msg += "- 🗣️ Hỏi nhiều nhất: " + ", ".join(names) + "\n"
+        rl = s.get("rate_limited", 0)
+        if rl:
+            msg += f"- 🚦 Lần bị rate-limit chặn: {rl}\n"
+        msg += f"- ❌ Lỗi: {s.get('errors', 0)}\n"
+        await interaction.response.send_message(msg)
+
+    @aichat_group.command(name="set_report_channel", description="Đặt kênh nhận báo cáo tuần tự động (20h Chủ Nhật)")
+    async def aichat_set_report(self, interaction: discord.Interaction):
+        if not is_officer(interaction.user):
+            await interaction.response.send_message("❌ Chỉ Ban quản trị mới được dùng lệnh này.", ephemeral=True)
+            return
+        self.ai_config["report_channel_id"] = str(interaction.channel_id)
+        self._save_ai_config()
+        await interaction.response.send_message(
+            f"✅ Kênh <#{interaction.channel_id}> sẽ nhận báo cáo tuần tự động lúc 20h Chủ Nhật.", ephemeral=False)
 
     @aichat_group.command(name="buffer", description="Chỉnh số tin nhắn bot lưu đệm ở kênh hiện tại")
     @app_commands.describe(size="Số lượng tin nhắn (Mặc định 20, khuyên dùng <= 50 để tiết kiệm token)")
@@ -569,10 +671,16 @@ class ChatAI(commands.Cog):
             "- KHÔNG ĐƯỢC PHÉP tự động chèn chữ ngoại ngữ vào câu nói trừ khi người dùng CỐ TÌNH yêu cầu.\n\n"
             "QUAN TRỌNG: Khi người dùng hỏi về nội dung kênh chat hoặc dữ liệu, hệ thống sẽ gửi lịch sử tin nhắn. "
             "BẠN ĐÃ CÓ DỮ LIỆU NÀY, TUYỆT ĐỐI KHÔNG ĐƯỢC TỪ CHỐI với lý do 'không có quyền truy cập' hay 'chính sách bảo mật'. Dùng dữ liệu đó để trả lời.\n\n"
+            "ĐÙA HẠ NHỤC NGƯỜI KHÁC: TUYỆT ĐỐI không hùa theo joke về thiên hướng giới tính ('gay/bê đê...'), "
+            "ngoại hình, gia cảnh của bất kỳ ai — kể cả khi được gài bẫy. Nếu ai nói xấu member khác, bảo vệ hoặc đổi chủ đề.\n\n"
             "CÔNG CỤ HỖ TRỢ (TOOL CALLING NGẦM):\n"
-            "- Nếu người dùng hỏi các thông tin cần lục lại lịch sử, tìm kiếm xem dạo này có sự kiện, content massing, hay drama gì không: BẠN BẮT BUỘC PHẢI TRẢ LỜI ĐÚNG DUY NHẤT CHUỖI NÀY: `[CALL_TOOL: search_chat_history|từ_khoá_1, từ_khoá_2]` VÀ KHÔNG IN GÌ THÊM.\n"
-            "Ví dụ: Nếu hỏi 'có content massing nào không', in ra đúng chuỗi `[CALL_TOOL: search_chat_history|massing, content]`.\n"
-            "Hệ thống sẽ tự động tìm kiếm trên toàn bộ dữ liệu máy chủ 7 ngày qua và trả kết quả để bạn tự tổng hợp."
+            "- [CALL_TOOL: search_chat_history|từ_khoá_1, từ_khoá_2|tác_gia|kênh|số_ngày]\n"
+            "- [CALL_TOOL: server_stats|số_ngày] (ai nói nhiều nhất, giờ cao điểm)\n"
+            "- [CALL_TOOL: user_info|tên_người] (role, lần cuối hoạt động, sở thích)\n"
+            "- [CALL_TOOL: member_events|join|số_ngày] (ai mới vào/ra/kick/ban)\n"
+            "- [CALL_TOOL: apply_stats|số_ngày] (thống kê đơn apply)\n"
+            "Khi cần data server mà context chưa có: in ĐÚNG chuỗi tool và KHÔNG in gì thêm. "
+            "Hệ thống sẽ trả kết quả để bạn tổng hợp tự nhiên như người biết sẵn."
         )
 
     async def _fetch_url_content(self, url: str) -> str:
@@ -1002,6 +1110,318 @@ class ChatAI(commands.Cog):
         block += footer
         return block
 
+    # ── TOOL CALLING MỞ RỘNG ────────────────────────────────────────────────
+    # Model trả về đúng chuỗi [CALL_TOOL: tên|tham_số] → hệ thống chạy query thật
+    # rồi nạp kết quả vào prompt cho model tổng hợp.
+
+    _TOOL_RE = re.compile(r'\[CALL_TOOL:\s*([a-z_]+)\s*(?:\|\s*(.*?))?\]',
+                          re.IGNORECASE | re.DOTALL)
+
+    def _norm_name(self, s: str) -> str:
+        return self._norm_text((s or "").strip().lstrip("@"))
+
+    @staticmethod
+    def _since_iso(days: int) -> str:
+        from datetime import datetime, timezone, timedelta
+        d = max(1, min(int(days or 7), 90))
+        return (datetime.now(timezone.utc) - timedelta(days=d)).isoformat()
+
+    async def _tool_search_chat_history(self, args: list, message) -> str:
+        """[CALL_TOOL: search_chat_history|keywords|author|channel|days] — all trừ keywords optional."""
+        keywords = [k.strip().lower() for k in (args[0] if args else "").split(",") if k.strip()]
+        author = self._norm_name(args[1]) if len(args) > 1 and args[1].strip() else None
+        channel = args[2].strip() if len(args) > 2 and args[2].strip() else None
+        days = int(args[3]) if len(args) > 3 and args[3].strip().isdigit() else 30
+        since = self._since_iso(days)
+
+        def _q(c):
+            q = (c.table("chat_history")
+                 .select("id,author_name,content,created_at,channel_id,channel_name")
+                 .gte("created_at", since)
+                 .order("created_at", desc=True)
+                 .limit(400))
+            if author:
+                q = q.ilike("author_name", f"%{author}%")
+            if channel:
+                if channel.isdigit():
+                    q = q.eq("channel_id", channel)
+                else:
+                    q = q.ilike("channel_name", f"%{self._norm_name(channel)}%")
+            return q
+
+        resp, err = await asyncio.to_thread(execute, _q)
+        data = resp.data if (not err and resp and resp.data) else []
+
+        if keywords:
+            data = [r for r in data
+                    if any(kw in (r.get("content") or "").lower() for kw in keywords)]
+        if not data:
+            return (f"[HỆ THỐNG TRẢ VỀ: Không tìm thấy tin nhắn nào khớp "
+                    f"trong {days} ngày qua.]")
+
+        seen = set()
+        final = []
+        for r in sorted(data, key=lambda x: x.get("created_at", "")):
+            if r["id"] not in seen:
+                seen.add(r["id"])
+                final.append(r)
+        out = (f"[HỆ THỐNG TRẢ VỀ: {len(final)} tin nhắn khớp ({days} ngày qua)]\n")
+        for r in final[-40:]:
+            ts = (r.get("created_at") or "")[:16].replace("T", " ")
+            out += (f"- [{r.get('channel_name')}] {r.get('author_name')} "
+                    f"({ts}): {(r.get('content') or '')[:200]}\n")
+        return out
+
+    async def _tool_server_stats(self, args: list, message) -> str:
+        """[CALL_TOOL: server_stats|days] — ai nói nhiều nhất, giờ cao điểm, member mới."""
+        from core.member_store import top_chatters, count_joins_since
+        days = int(args[0]) if args and args[0].strip().isdigit() else 7
+        since = self._since_iso(days)
+
+        def _total(c):
+            return c.table("chat_history").select(
+                "id", count="exact").gte("created_at", since)
+
+        resp, err = await asyncio.to_thread(execute, _total)
+        total = getattr(resp, "count", 0) or 0 if not err else 0
+
+        def _hours(c):
+            return (c.table("chat_history").select("created_at")
+                    .gte("created_at", since).limit(2000))
+
+        resp2, err2 = await asyncio.to_thread(execute, _hours)
+        hours = {}
+        if not err2 and resp2 and resp2.data:
+            for r in resp2.data:
+                h = (r.get("created_at") or "")[11:13]
+                if h:
+                    hours[h] = hours.get(h, 0) + 1
+        peak = max(hours.items(), key=lambda x: x[1]) if hours else None
+
+        top = await asyncio.to_thread(top_chatters, since, 8)
+        joins = await asyncio.to_thread(count_joins_since, since)
+
+        out = f"[HỆ THỐNG TRẢ VỀ: THỐNG KÊ SERVER {days} NGÀY QUA]\n"
+        out += f"- Tổng số tin nhắn: {total}\n"
+        out += f"- Thành viên mới tham gia server: {joins}\n"
+        if top:
+            out += "- Top người nói nhiều nhất: " + ", ".join(
+                f"{n} ({c} tin)" for n, c in top) + "\n"
+        if peak:
+            out += f"- Khung giờ hoạt động mạnh nhất: khoảng {peak[0]}h UTC ({peak[1]} tin)\n"
+        if message.guild:
+            out += f"- Tổng thành viên server hiện tại: {message.guild.member_count}\n"
+        return out
+
+    async def _tool_user_info(self, args: list, message) -> str:
+        """[CALL_TOOL: user_info|tên_user] — role, join date, lần cuối activity, hồ sơ."""
+        from core.member_store import (
+            get_last_seen, count_user_messages, get_profile, get_events,
+        )
+        if not args or not args[0].strip():
+            return "[HỆ THỐNG TRẢ VỀ: Cần chỉ định tên người dùng.]"
+        needle = self._norm_name(args[0])
+        guild = message.guild
+        if not guild:
+            return "[HỆ THỐNG TRẢ VỀ: Không có thông tin server.]"
+
+        member = discord.utils.find(
+            lambda m: needle in self._norm_name(m.display_name)
+            or needle in self._norm_name(m.name),
+            guild.members)
+        if member is None:
+            return (f"[HỆ THỐNG TRẢ VỀ: Không tìm thấy member nào khớp tên "
+                    f"'{args[0].strip()}' trong server.]")
+
+        uid = str(member.id)
+        out = f"[HỆ THỐNG TRẢ VỀ: HỒ SƠ '{member.display_name}']\n"
+        roles = [r.name for r in member.roles if r.name != "@everyone"]
+        out += f"- Roles: {', '.join(roles) if roles else 'Member'}\n"
+        if member.joined_at:
+            days_in = (datetime.now(timezone.utc) - member.joined_at).days
+            out += f"- Joined server: {member.joined_at.strftime('%d/%m/%Y')} ({days_in} ngày)\n"
+        if member.premium_since:
+            out += f"- Boost server từ: {member.premium_since.strftime('%d/%m/%Y')}\n"
+        last_seen = await asyncio.to_thread(get_last_seen, uid)
+        if last_seen:
+            ls = datetime.fromisoformat(last_seen.replace("Z", "+00:00"))
+            hrs = (datetime.now(timezone.utc) - ls).total_seconds() / 3600
+            out += f"- Tin nhắn gần nhất: {ls.strftime('%d/%m %H:%M')} UTC "
+            out += (f"({hrs:.0f} giờ trước)\n" if hrs >= 24
+                    else f"(hôm nay, {hrs:.1f} giờ trước)\n")
+        else:
+            out += "- Không có tin nhắn nào được ghi trong DB\n"
+        cnt7 = await asyncio.to_thread(count_user_messages, uid, self._since_iso(7))
+        out += f"- Số tin nhắn 7 ngày qua: {cnt7}\n"
+        profile = await asyncio.to_thread(get_profile, uid)
+        if profile:
+            if profile.get("interests"):
+                out += f"- Sở thích (bot ghi nhận): {profile['interests']}\n"
+            if profile.get("personality"):
+                out += f"- Tính cách chat (bot ghi nhận): {profile['personality']}\n"
+        events = await asyncio.to_thread(get_events, None, uid, None, None, 5)
+        if events:
+            out += "- Sự kiện gần đây: " + "; ".join(
+                f"{e['event_type']} ({(e.get('created_at') or '')[:10]})"
+                for e in events) + "\n"
+        return out
+
+    async def _tool_member_events(self, args: list, message) -> str:
+        """[CALL_TOOL: member_events|loai|days] — lịch sử ra/vào/role change."""
+        from core.member_store import get_events
+        etype = args[0].strip().lower() if args and args[0].strip() else "all"
+        days = int(args[1]) if len(args) > 1 and args[1].strip().isdigit() else 7
+        since = self._since_iso(days)
+        real_type = None if etype == "all" else etype
+        rows = await asyncio.to_thread(get_events, real_type, None, since, None, 300)
+
+        if not rows:
+            return (f"[HỆ THỐNG TRẢ VỀ: Không có sự kiện nào loại '{etype}' "
+                    f"trong {days} ngày qua.]")
+
+        counts = {}
+        for r in rows:
+            counts[r["event_type"]] = counts.get(r["event_type"], 0) + 1
+        out = f"[HỆ THỐNG TRẢ VỀ: SỰ KIỆN THÀNH VIÊN {days} NGÀY QUA]\n"
+        out += "- Tổng cộng: " + ", ".join(f"{k}: {v}" for k, v in
+                                           sorted(counts.items())) + "\n"
+        for e in rows[:12]:
+            det = e.get("details") or {}
+            extra = ""
+            if det.get("added"):
+                extra += f" (+{','.join(det['added'])})"
+            if det.get("removed"):
+                extra += f" (-{','.join(det['removed'])})"
+            if det.get("reason"):
+                extra += f" lý do: {det['reason']}"
+            ts = (e.get("created_at") or "")[:16].replace("T", " ")
+            out += f"- {e.get('username','?')} — {e['event_type']}{extra} ({ts})\n"
+        if len(rows) > 12:
+            out += f"...và {len(rows) - 12} sự kiện khác\n"
+        return out
+
+    async def _tool_apply_stats(self, args: list, message) -> str:
+        """[CALL_TOOL: apply_stats|days] — thống kê đơn apply trong kênh apply."""
+        days = int(args[0]) if args and args[0].strip().isdigit() else 7
+        since = self._since_iso(days)
+
+        def _channels(c):
+            return c.table("discord_channels").select("id,name").limit(500)
+
+        resp, err = await asyncio.to_thread(execute, _channels)
+        chans = resp.data if (not err and resp and resp.data) else []
+        keys = ("apply", "tuyen", "ung tuyen", "ungtuyen", "recruit", "đơn", "don")
+        matched = [ch for ch in chans
+                   if any(k in self._norm_name(ch.get("name", "")) for k in keys)]
+        # Fallback: tìm trong guild (khi discord_channels chưa có data)
+        if not matched and message.guild:
+            matched = [{"id": str(c.id), "name": c.name} for c in message.guild.text_channels
+                       if any(k in self._norm_name(c.name) for k in keys)]
+        if not matched:
+            return ("[HỆ THỐNG TRẢ VỀ: Không tìm thấy kênh nào có tên chứa "
+                    "'apply'/'tuyển' trong server.]")
+
+        out = f"[HỆ THỐNG TRẢ VỀ: THỐNG KÊ APPLY {days} NGÀY QUA]\n"
+        for ch in matched[:3]:
+            cid, cname = ch["id"], ch.get("name", "?")
+
+            def _count(c, cid=cid):
+                return (c.table("chat_history").select("id", count="exact")
+                        .eq("channel_id", cid).gte("created_at", since))
+
+            resp2, err2 = await asyncio.to_thread(execute, _count)
+            n = getattr(resp2, "count", 0) or 0 if not err2 else 0
+
+            def _recent(c, cid=cid):
+                return (c.table("chat_history")
+                        .select("author_name,content,created_at")
+                        .eq("channel_id", cid).gte("created_at", since)
+                        .order("created_at", desc=True).limit(50))
+
+            resp3, err3 = await asyncio.to_thread(execute, _recent)
+            rows = resp3.data if (not err3 and resp3 and resp3.data) else []
+            authors = list(dict.fromkeys(r.get("author_name", "?") for r in rows))
+            out += f"#{cname}: {n} tin nhắn từ {len(authors)} người\n"
+            if authors:
+                out += f"  Người gửi: {', '.join(authors[:10])}\n"
+            for r in rows[:3]:
+                ts = (r.get("created_at") or "")[:16].replace("T", " ")
+                out += f"  Gần nhất - {r.get('author_name')} ({ts}): {(r.get('content') or '')[:120]}\n"
+        out += ("LƯU Ý: 'tin nhắn' ≈ đơn/nội dung apply — mỗi người có thể gửi nhiều tin. "
+                "Đếm theo SỐ NGƯỜI khi hỏi 'bao nhiêu người apply'.\n")
+        return out
+
+    async def _execute_tool(self, name: str, args_str: str, message) -> str:
+        args = [a for a in (args_str or "").split("|")]
+        handlers = {
+            "search_chat_history": self._tool_search_chat_history,
+            "server_stats": self._tool_server_stats,
+            "user_info": self._tool_user_info,
+            "member_events": self._tool_member_events,
+            "apply_stats": self._tool_apply_stats,
+        }
+        handler = handlers.get((name or "").lower())
+        if handler is None:
+            return f"[HỆ THỐNG TRẢ VỀ: Tool '{name}' không tồn tại.]"
+        try:
+            return await handler(args, message)
+        except Exception as e:
+            print(f"[tool:{name}] Lỗi: {e}")
+            return f"[HỆ THỐNG TRẢ VỀ: Lỗi khi lấy dữ liệu ({type(e).__name__}). Hãy trả lời rằng bạn không lấy được data lúc này.]"
+
+    # ── TRÍ NHỚ DÀI HẠN: hồ sơ + /remember + hội thoại bot<->user ───────────
+    def _gather_user_memory_sync(self, user) -> str:
+        """Nạp memory/profile/hội thoại cũ của user (sync — gọi qua to_thread)."""
+        try:
+            uid = str(user.id)
+            parts = []
+            profile = get_profile(uid)
+            if profile:
+                p_lines = []
+                if profile.get("interests"):
+                    p_lines.append(f"- Sở thích: {profile['interests']}")
+                if profile.get("personality"):
+                    p_lines.append(f"- Tính cách chat: {profile['personality']}")
+                if profile.get("notes"):
+                    p_lines.append(f"- Ghi chú khác: {profile['notes']}")
+                if p_lines:
+                    parts.append("[HỒ SƠ BOT TỰ RÚT RA VỀ NGƯỜI NÀY]\n" + "\n".join(p_lines))
+            facts = get_memories(uid, limit=10)
+            if facts:
+                lines = "\n".join(f"- {r['content']}" for r in facts)
+                parts.append("[NHỮNG GÌ NGƯỜI NÀY ĐÃ DẠY BẠN NHỚ (/remember)]\n" + lines)
+            convo = get_conversation(uid, limit=8)
+            if convo:
+                parts.append("[HỘI THOẠI GẦN NHẤT GIỮA BẠN VÀ NGƯỜI NÀY (các lần trước)]\n" + convo)
+            if not parts:
+                return ""
+            return ("--- TRÍ NHỚ CỦA BẠN VỀ NGƯỜI DÙNG NÀY "
+                    "(dùng để xưng hô/đối xử phù hợp, KHÔNG đọc to ra) ---\n"
+                    + "\n\n".join(parts) + "\n--------------------------------------\n\n")
+        except Exception as e:
+            print(f"[user-memory] Lỗi nạp trí nhớ user: {e}")
+            return ""
+
+    async def _search_knowledge_async(self, query: str, top_k: int = 3) -> str:
+        """Tìm knowledge đã dạy (/teach) bằng semantic search. Trả block text hoặc ''."""
+        try:
+            emb = await asyncio.to_thread(embed_text_sync, query)
+            if not emb:
+                return ""
+            rows = await asyncio.to_thread(search_knowledge, emb, None, top_k)
+            rows = [r for r in rows if r.get("similarity", 0) >= 0.35]
+            if not rows:
+                return ""
+            block = "--- KIẾN THỨC ĐÃ ĐƯỢC DẠY (ưu tiên dùng để trả lời) ---\n"
+            for r in rows:
+                body = (r.get("body") or "")[:800]
+                block += f"[{r.get('title')}] {body}\n"
+            block += "--------------------------------------\n\n"
+            return block
+        except Exception as e:
+            print(f"[knowledge-search] Lỗi: {e}")
+            return ""
+
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
         # Bỏ qua tin nhắn từ chính bot hoặc các bot khác
@@ -1093,11 +1513,44 @@ class ChatAI(commands.Cog):
         if not (is_mentioned or is_reply or is_keyword_trigger or is_random_intercept):
             return
 
+        # RATE-LIMIT per-user: officer exempt, intercept (bot tự nói leo) không tính
+        if not is_random_intercept and not is_officer(message.author):
+            if self._is_rate_limited(str(message.author.id)):
+                self._bump_stat("rate_limited")
+                try:
+                    await message.reply(
+                        "Ê bro ơi từ từ thoi 🙏 Bot chạy free tier mà, "
+                        f"hỏi tối đa {RATE_LIMIT_MAX} câu/{RATE_LIMIT_WINDOW // 60} phút thôi, "
+                        "chill xíu rồi hỏi tiếp!")
+                except Exception:
+                    pass
+                return
+            self._bump_stat("users", str(message.author.id))
+
         # E3: báo "đang gõ" tức thì để user thấy phản hồi ngay (không đợi parse xong)
         try:
             await message.channel.trigger_typing()
         except Exception:
             pass
+
+        # REACTION CẢM XÚC: với tin nhắn nói leo ngẫu nhiên, ~40% chỉ thả emoji
+        # phản ứng (rẻ hơn nhiều so với gọi model) thay vì trả lời bằng chữ.
+        if is_random_intercept and random.random() < 0.4:
+            game_emojis = ["⚔️", "💀", "🎮", "🪓", "🛡️"]
+            fun_emojis = ["😂", "🤣", "😆", "👀"]
+            calm_emojis = ["🤔", "😅", "😏", "🙃"]
+            if any(kw in content_lower for kw in
+                   ("gank", "albion", "chết", "massing", "cta", "set", "loot")):
+                pool = game_emojis
+            elif any(kw in content_lower for kw in ("haha", "lol", "vui", "cười", "😂", "🤣")):
+                pool = fun_emojis
+            else:
+                pool = calm_emojis
+            try:
+                await message.add_reaction(random.choice(pool))
+            except Exception:
+                pass  # thiếu quyền Add Reactions thì bỏ qua
+            return
 
         if not (OPENROUTER_API_KEY or GEMINI_API_KEY or OLLAMA_API_KEY):
             await message.reply("Xin lỗi, tính năng AI đang bị tắt do chưa cấu hình API Key.")
@@ -1221,6 +1674,13 @@ class ChatAI(commands.Cog):
                 for i, doc in enumerate(top_docs):
                     library_context += f"Tài liệu {i+1}: Tiêu đề '{doc.get('title')}' bởi {doc.get('author')}. Nội dung: {doc.get('content')}\n"
                 library_context += "--------------------------------------\n\n"
+
+        # Trí nhớ dài hạn về người dùng (profile + /remember + hội thoại cũ)
+        user_memory_context = await asyncio.to_thread(
+            self._gather_user_memory_sync, message.author)
+
+        # Knowledge đã dạy (/teach) — semantic search theo câu hỏi hiện tại
+        knowledge_context = await self._search_knowledge_async(content)
         
         all_channel_ids = list(set(channel_mentions + link_mentions))
         
@@ -1357,8 +1817,12 @@ class ChatAI(commands.Cog):
         user_info += ": "
 
         # Gộp ngữ cảnh và câu hỏi
-        if guild_info or context_data or reply_context or web_context or library_context or summary_context:
-            prompt = guild_info + context_data + reply_context + library_context + web_context + summary_context + f"\n{user_info}" + content
+        if (guild_info or context_data or reply_context or web_context
+                or library_context or summary_context or user_memory_context
+                or knowledge_context):
+            prompt = (guild_info + context_data + reply_context + library_context
+                      + knowledge_context + web_context + summary_context
+                      + user_memory_context + f"\n{user_info}" + content)
         else:
             prompt = f"{user_info}\n" + content
             
@@ -1407,7 +1871,6 @@ class ChatAI(commands.Cog):
                             last_error = None
                     except Exception as e:
                         last_error = f"openrouter/{sm_model}: {e}"
-                        self._frozen_until[i] = now + FAILOVER_FREEZE_SECONDS
 
                 if reply_text is None:
                     for i in steps_to_try:
@@ -1445,59 +1908,34 @@ class ChatAI(commands.Cog):
                         if reply_text:
                             break
 
-                    if reply_text and "[CALL_TOOL: search_chat_history|" in reply_text:
-                        print(f"🛠️ Kích hoạt Tool ngầm: {reply_text.strip()}")
+                    if reply_text and "[CALL_TOOL:" in reply_text:
+                        print(f"🛠️ Kích hoạt Tool ngầm: {reply_text.strip()[:120]}")
+                        self._bump_stat("tools", (self._TOOL_RE.search(reply_text).group(1)
+                                                  if self._TOOL_RE.search(reply_text) else "?"))
                         try:
-                            match = re.search(r'\[CALL_TOOL: search_chat_history\|(.*?)\]', reply_text)
-                            keywords_str = match.group(1) if match else ""
-                            keywords = [k.strip().lower() for k in keywords_str.split(',') if k.strip()]
+                            match = self._TOOL_RE.search(reply_text)
+                            if match:
+                                tool_result = await self._execute_tool(
+                                    match.group(1), match.group(2) or "", message)
 
-                            from core.database import execute
-                            res, err = execute(lambda c: c.table("chat_history")
-                                                 .select("*").order("created_at", desc=True).limit(150))
-                            if err:
-                                print(f"Error searching chat_history: {err}")
-                                data = []
-                            else:
-                                data = res.data if res and res.data else []
-                            
-                            filtered = []
-                            if keywords:
-                                for row in data:
-                                    content_lower = row.get("content", "").lower()
-                                    if any(kw in content_lower for kw in keywords):
-                                        filtered.append(row)
-                                filtered.extend(data[:10]) # Kẹp thêm 10 tin mới nhất để lấy context chung
-                            else:
-                                filtered = data[:30]
-                                
-                            unique_msgs = {row["id"]: row for row in filtered}
-                            final_msgs = sorted(unique_msgs.values(), key=lambda x: x.get("created_at", ""))
-                            
-                            if not final_msgs:
-                                tool_result = "[HỆ THỐNG TRẢ VỀ: Không tìm thấy lịch sử chat nào khớp với yêu cầu trong 7 ngày qua.]"
-                            else:
-                                tool_result = f"[HỆ THỐNG TRẢ VỀ: Kết quả tìm kiếm lịch sử chat toàn server]\n"
-                                for m in final_msgs:
-                                    ch_name = m.get('channel_name', 'unknown')
-                                    time_str = m.get('created_at', '')[:16].replace('T', ' ')
-                                    tool_result += f"- [Kênh: {ch_name}] {m.get('author_name')} ({time_str}): {m.get('content')}\n"
-                                    
-                            prompt += f"\n\n{tool_result}\n[HỆ THỐNG: Dựa vào lịch sử chat ở trên, hãy trả lời câu hỏi của người dùng. Nếu không có thông tin, hãy nói là không có.]"
-                            
-                            gemini_parts[0]["text"] = prompt
-                            if or_content[0]["type"] == "text":
-                                or_content[0]["text"] = prompt
-                            
-                            if provider == "gemini":
-                                reply_text = await self._call_gemini(model, step_instruction, gemini_parts, FAILOVER_STEP_TIMEOUT)
-                            elif provider == "openrouter":
-                                reply_text = await self._call_openrouter(model, step_instruction, prompt, or_content, has_images, FAILOVER_STEP_TIMEOUT)
-                            else:
-                                reply_text = await self._call_ollama(model, step_instruction, prompt, FAILOVER_STEP_TIMEOUT)
+                                prompt += (f"\n\n{tool_result}\n"
+                                           "[HỆ THỐNG: Dựa vào dữ liệu ở trên, hãy trả lời "
+                                           "câu hỏi của người dùng bằng tiếng Việt, tự nhiên. "
+                                           "Nếu không đủ dữ liệu, nói rõ là không có — KHÔNG bịa.]")
+
+                                gemini_parts[0]["text"] = prompt
+                                if or_content[0]["type"] == "text":
+                                    or_content[0]["text"] = prompt
+
+                                if provider == "gemini":
+                                    reply_text = await self._call_gemini(model, step_instruction, gemini_parts, FAILOVER_STEP_TIMEOUT * 3)
+                                elif provider == "openrouter":
+                                    reply_text = await self._call_openrouter(model, step_instruction, prompt, or_content, has_images, FAILOVER_STEP_TIMEOUT * 3)
+                                else:
+                                    reply_text = await self._call_ollama(model, step_instruction, prompt, FAILOVER_STEP_TIMEOUT * 3)
                         except Exception as e:
-                            print(f"Lỗi khi thực thi Tool search_chat_history: {e}")
-                            reply_text = "Xin lỗi, tôi không thể lấy dữ liệu lịch sử lúc này do lỗi hệ thống Database."
+                            print(f"Lỗi khi thực thi Tool: {e}")
+                            reply_text = "Xin lỗi, tôi không thể lấy dữ liệu lúc này do lỗi hệ thống Database."
 
                 if reply_text is None:
                     print(f"❌ Toàn bộ chuỗi dự phòng AI đều lỗi. Lỗi cuối: {last_error}")
@@ -1505,6 +1943,18 @@ class ChatAI(commands.Cog):
                     return
 
                 allowed_mentions = discord.AllowedMentions(everyone=False, roles=False, users=True)
+
+                # Thống kê: reply thành công từ provider nào
+                self._bump_stat("replies")
+                self._bump_stat("providers", f"{provider}/{model}")
+
+                # Lưu hội thoại bot<->user (nhớ dài hạn qua các phiên) — ngầm, không chặn reply
+                try:
+                    self.bot.loop.create_task(asyncio.to_thread(
+                        save_exchange, str(message.author.id), channel_id_str,
+                        content, reply_text))
+                except Exception as e:
+                    print(f"[user_chat_history] Lỗi lưu hội thoại: {e}")
 
                 # Discord giới hạn 2000 ký tự mỗi tin nhắn
                 if len(reply_text) <= 2000:
@@ -1518,6 +1968,7 @@ class ChatAI(commands.Cog):
                 import traceback
                 traceback.print_exc()
                 print(f"Chat AI Error: {e}")
+                self._bump_stat("errors")
                 await message.reply(f"Xin lỗi, tôi đang gặp lỗi khi kết nối với AI hoặc xử lý yêu cầu này.\nLỗi kỹ thuật: `{type(e).__name__}: {e}`")
 
 async def setup(bot: commands.Bot):
