@@ -262,9 +262,20 @@ class ChatAI(commands.Cog):
         total = 0
         ok = 0
         done = 0
+        # Text channels + forum threads (forum không chứa tin nhắn trực tiếp)
         channels = [c for c in guild.text_channels
                     if (c.permissions_for(guild.me) if guild.me else None)
                     and c.permissions_for(guild.me).read_message_history]
+        for forum in getattr(guild, "forums", []):
+            perms = forum.permissions_for(guild.me) if guild.me else None
+            if not perms or not perms.read_message_history:
+                continue
+            channels.extend(forum.threads)
+            try:
+                async for thread in forum.archived_threads(limit=100):
+                    channels.append(thread)
+            except Exception:
+                pass
         n_total = len(channels)
         try:
             for ch in channels:
@@ -1117,6 +1128,28 @@ class ChatAI(commands.Cog):
     _TOOL_RE = re.compile(r'\[CALL_TOOL:\s*([a-z_]+)\s*(?:\|\s*(.*?))?\]',
                           re.IGNORECASE | re.DOTALL)
 
+    def _parse_tool_call(self, text: str) -> tuple[str, str] | None:
+        """Parser chịu lỗi cú pháp từ model.
+
+        Chấp nhận cả các dạng model hay in sai:
+        - [CALL_TOOL: apply_stats|7]          (chuẩn)
+        - [Call_Tool: apply_stats[7]          (thiếu ] , dùng [7] làm args)
+        - [CALL_TOOL:apply_stats|7]           (thiếu space)
+        Trả (name, args_str) hoặc None.
+        """
+        m = re.search(r'\[?\s*CALL_TOOL\s*:\s*([a-zA-Z_]+)\s*(?:\|\s*([^\]]*))?',
+                      text, re.IGNORECASE)
+        if not m:
+            return None
+        name = m.group(1).lower()
+        args_str = (m.group(2) or "").strip()
+        # Model hay viết apply_stats[7] thay vì apply_stats|7 — bắt phần [..] phía sau
+        if not args_str:
+            m2 = re.match(r'\[([^\]]*)\]', text[m.end():].lstrip())
+            if m2:
+                args_str = m2.group(1).strip()
+        return name, args_str
+
     def _norm_name(self, s: str) -> str:
         return self._norm_text((s or "").strip().lstrip("@"))
 
@@ -1301,28 +1334,88 @@ class ChatAI(commands.Cog):
         return out
 
     async def _tool_apply_stats(self, args: list, message) -> str:
-        """[CALL_TOOL: apply_stats|days] — thống kê đơn apply trong kênh apply."""
+        """[CALL_TOOL: apply_stats|days] — thống kê đơn apply trong kênh apply.
+
+        Kênh FORUM: 1 đơn apply = 1 thread mới tạo → đếm theo thread.created_at
+        (chính xác hơn đếm tin nhắn, vì 1 người có thể chat nhiều tin trong thread).
+        Kênh text thường: fallback đếm tin nhắn.
+        """
         days = int(args[0]) if args and args[0].strip().isdigit() else 7
         since = self._since_iso(days)
+        from datetime import timedelta as _td
+        cutoff = datetime.now(timezone.utc) - _td(days=days)
 
+        keys = ("apply", "tuyen", "ung tuyen", "ungtuyen", "recruit", "đơn", "don")
+
+        # ── ƯU TIÊN: tìm forum channel thật trong guild (nguồn chuẩn) ──
+        forums = []
+        if message.guild:
+            forums = [f for f in getattr(message.guild, "forums", [])
+                      if any(k in self._norm_name(f.name) for k in keys)
+                      and (f.permissions_for(message.guild.me) is None
+                           or f.permissions_for(message.guild.me).read_messages)]
+
+        out = f"[HỆ THỐNG TRẢ VỀ: THỐNG KÊ APPLY {days} NGÀY QUA]\n"
+        found_any = False
+
+        for forum in forums[:2]:
+            found_any = True
+            # Gom thread đang mở + archive, tính ngày tạo từ snowflake id
+            threads = list(forum.threads)
+            try:
+                async for t in forum.archived_threads(limit=100):
+                    threads.append(t)
+            except Exception:
+                pass
+            new_threads = []
+            for t in threads:
+                try:
+                    t_created = discord.utils.snowflake_time(t.id)
+                    if t_created >= cutoff:
+                        owner = (t.owner_id and
+                                 message.guild.get_member(t.owner_id)) if message.guild else None
+                        owner_name = (owner.display_name if owner
+                                      else getattr(t, "owner_id", None) and f"ID {t.owner_id}"
+                                      or "?")
+                        new_threads.append((owner_name, t.name, t_created))
+                except Exception:
+                    continue
+            new_threads.sort(key=lambda x: x[2], reverse=True)
+            authors = list(dict.fromkeys(a for a, _, _ in new_threads))
+            out += f"#<forum>#{forum.name}: {len(new_threads)} thread (đơn apply) mới từ {len(authors)} người\n"
+            for a, tname, ts in new_threads[:10]:
+                out += f"  - {a} tạo thread '{tname}' lúc {ts.strftime('%d/%m %H:%M')} UTC\n"
+            if authors:
+                out += f"  Người tạo đơn: {', '.join(authors[:10])}\n"
+            # Tin nhắn gần nhất trong thread mới nhất (ngữ cảnh: đã ai rep chưa)
+            if new_threads:
+                tname_latest = new_threads[0][1]
+                latest = next((t for t in threads if t.name == tname_latest), None)
+                if latest:
+                    try:
+                        last_msg = None
+                        async for m in latest.history(limit=1):
+                            last_msg = m
+                        if last_msg:
+                            age_h = (datetime.now(timezone.utc)
+                                     - last_msg.created_at).total_seconds() / 3600
+                            out += (f"  Thread mới nhất '{tname_latest}': tin cuối bởi "
+                                    f"{last_msg.author.display_name} {age_h:.0f}h trước\n")
+                    except Exception:
+                        pass
+
+        # ── Kênh text thường (không phải forum): đếm tin nhắn như cũ ──
         def _channels(c):
-            return c.table("discord_channels").select("id,name").limit(500)
+            return c.table("discord_channels").select("id,name,type").limit(500)
 
         resp, err = await asyncio.to_thread(execute, _channels)
         chans = resp.data if (not err and resp and resp.data) else []
-        keys = ("apply", "tuyen", "ung tuyen", "ungtuyen", "recruit", "đơn", "don")
         matched = [ch for ch in chans
-                   if any(k in self._norm_name(ch.get("name", "")) for k in keys)]
-        # Fallback: tìm trong guild (khi discord_channels chưa có data)
-        if not matched and message.guild:
-            matched = [{"id": str(c.id), "name": c.name} for c in message.guild.text_channels
-                       if any(k in self._norm_name(c.name) for k in keys)]
-        if not matched:
-            return ("[HỆ THỐNG TRẢ VỀ: Không tìm thấy kênh nào có tên chứa "
-                    "'apply'/'tuyển' trong server.]")
+                   if any(k in self._norm_name(ch.get("name", "")) for k in keys)
+                   and ch.get("type") not in ("forum", "ForumChannel", "ChannelType.forum")]
 
-        out = f"[HỆ THỐNG TRẢ VỀ: THỐNG KÊ APPLY {days} NGÀY QUA]\n"
-        for ch in matched[:3]:
+        for ch in matched[:2]:
+            found_any = True
             cid, cname = ch["id"], ch.get("name", "?")
 
             def _count(c, cid=cid):
@@ -1341,14 +1434,15 @@ class ChatAI(commands.Cog):
             resp3, err3 = await asyncio.to_thread(execute, _recent)
             rows = resp3.data if (not err3 and resp3 and resp3.data) else []
             authors = list(dict.fromkeys(r.get("author_name", "?") for r in rows))
-            out += f"#{cname}: {n} tin nhắn từ {len(authors)} người\n"
+            out += f"#{cname} (kênh thường): {n} tin nhắn từ {len(authors)} người\n"
             if authors:
                 out += f"  Người gửi: {', '.join(authors[:10])}\n"
-            for r in rows[:3]:
-                ts = (r.get("created_at") or "")[:16].replace("T", " ")
-                out += f"  Gần nhất - {r.get('author_name')} ({ts}): {(r.get('content') or '')[:120]}\n"
-        out += ("LƯU Ý: 'tin nhắn' ≈ đơn/nội dung apply — mỗi người có thể gửi nhiều tin. "
-                "Đếm theo SỐ NGƯỜI khi hỏi 'bao nhiêu người apply'.\n")
+
+        if not found_any:
+            return ("[HỆ THỐNG TRẢ VỀ: Không tìm thấy kênh nào có tên chứa "
+                    "'apply'/'tuyển' trong server.]")
+        out += ("LƯU Ý: với kênh forum, mỗi THREAD = 1 đơn apply — đếm theo số thread/người tạo, "
+                "KHÔNG đếm số tin nhắn trong thread.\n")
         return out
 
     async def _execute_tool(self, name: str, args_str: str, message) -> str:
@@ -1698,7 +1792,33 @@ class ChatAI(commands.Cog):
                     if channel is None:
                         channel = await self.bot.fetch_channel(int(channel_id_str))
                         
-                    if hasattr(channel, 'history'):
+                    if isinstance(channel, discord.ForumChannel):
+                        # Forum không đọc history trực tiếp — gom tin mới nhất từ các thread con
+                        context_data += f"--- Nội dung kênh forum #{getattr(channel, 'name', 'unknown')} (gom từ các thread) ---\n"
+                        f_count = 0
+                        for thread in list(channel.threads)[:10]:
+                            if f_count >= 30:
+                                break
+                            try:
+                                async for fmsg in thread.history(limit=5):
+                                    if fmsg.author.bot or not (fmsg.content or "").strip():
+                                        continue
+                                    f_roles = "Member"
+                                    if isinstance(fmsg.author, discord.Member):
+                                        fr = [r.name for r in fmsg.author.roles if r.name != '@everyone']
+                                        if fr:
+                                            f_roles = ", ".join(fr)
+                                    context_data += (f"[{thread.name}] {fmsg.author.display_name} "
+                                                     f"({f_roles}): {fmsg.content}\n")
+                                    f_count += 1
+                                    if f_count >= 30:
+                                        break
+                            except Exception as e:
+                                print(f"[Error] Đọc thread {thread.name}: {e}")
+                        if f_count == 0:
+                            context_data += "[Forum này chưa có tin nhắn nào bot đọc được.]\n"
+                        context_data += "--------------------------------------\n\n"
+                    elif hasattr(channel, 'history'):
                         context_data += f"--- Nội dung kênh #{getattr(channel, 'name', 'unknown')} ---\n"
                         
                         buffer_items = list(self.get_buffer(channel_id_str))
@@ -1908,34 +2028,53 @@ class ChatAI(commands.Cog):
                         if reply_text:
                             break
 
-                    if reply_text and "[CALL_TOOL:" in reply_text:
+                    # Vòng lặp tool: model có thể gọi tool nhiều lượt liên tiếp (tối đa 2)
+                    tool_rounds = 0
+                    while (reply_text and "CALL_TOOL" in reply_text.upper()
+                           and tool_rounds < 2):
+                        tool_rounds += 1
+                        parsed = self._parse_tool_call(reply_text)
                         print(f"🛠️ Kích hoạt Tool ngầm: {reply_text.strip()[:120]}")
-                        self._bump_stat("tools", (self._TOOL_RE.search(reply_text).group(1)
-                                                  if self._TOOL_RE.search(reply_text) else "?"))
                         try:
-                            match = self._TOOL_RE.search(reply_text)
-                            if match:
+                            if parsed is None:
+                                # Model in chuỗi tool sai cú pháp → nhắc gọi lại đúng
+                                prompt += ("\n\n[HỆ THỐNG: Chuỗi CALL_TOOL bạn vừa in SAI CÚ PHÁP. "
+                                           "In lại ĐÚNG dạng [CALL_TOOL: tên_tool|tham_số] và KHÔNG in chữ gì khác, "
+                                           "hoặc nếu đã đủ dữ liệu thì trả lời thẳng câu hỏi.]")
+                            else:
+                                tool_name, tool_args = parsed
+                                self._bump_stat("tools", tool_name)
                                 tool_result = await self._execute_tool(
-                                    match.group(1), match.group(2) or "", message)
-
+                                    tool_name, tool_args, message)
                                 prompt += (f"\n\n{tool_result}\n"
                                            "[HỆ THỐNG: Dựa vào dữ liệu ở trên, hãy trả lời "
                                            "câu hỏi của người dùng bằng tiếng Việt, tự nhiên. "
-                                           "Nếu không đủ dữ liệu, nói rõ là không có — KHÔNG bịa.]")
+                                           "Nếu không đủ dữ liệu, nói rõ là không có — KHÔNG bịa. "
+                                           "TUYỆT ĐỐI KHÔNG in lại chuỗi CALL_TOOL trong câu trả lời.]")
 
-                                gemini_parts[0]["text"] = prompt
-                                if or_content[0]["type"] == "text":
-                                    or_content[0]["text"] = prompt
+                            gemini_parts[0]["text"] = prompt
+                            if or_content[0]["type"] == "text":
+                                or_content[0]["text"] = prompt
 
-                                if provider == "gemini":
-                                    reply_text = await self._call_gemini(model, step_instruction, gemini_parts, FAILOVER_STEP_TIMEOUT * 3)
-                                elif provider == "openrouter":
-                                    reply_text = await self._call_openrouter(model, step_instruction, prompt, or_content, has_images, FAILOVER_STEP_TIMEOUT * 3)
-                                else:
-                                    reply_text = await self._call_ollama(model, step_instruction, prompt, FAILOVER_STEP_TIMEOUT * 3)
+                            if provider == "gemini":
+                                reply_text = await self._call_gemini(model, step_instruction, gemini_parts, FAILOVER_STEP_TIMEOUT * 3)
+                            elif provider == "openrouter":
+                                reply_text = await self._call_openrouter(model, step_instruction, prompt, or_content, has_images, FAILOVER_STEP_TIMEOUT * 3)
+                            else:
+                                reply_text = await self._call_ollama(model, step_instruction, prompt, FAILOVER_STEP_TIMEOUT * 3)
                         except Exception as e:
                             print(f"Lỗi khi thực thi Tool: {e}")
                             reply_text = "Xin lỗi, tôi không thể lấy dữ liệu lúc này do lỗi hệ thống Database."
+                            break
+
+                    # An toàn cuối: nếu reply VẪN còn sót chuỗi tool → dọn sạch trước khi gửi,
+                    # không bao giờ leak [CALL_TOOL:...] ra chat cho user thấy.
+                    if reply_text and "CALL_TOOL" in reply_text.upper():
+                        cleaned = re.sub(r'\[?[^\]]*CALL_TOOL[^\]]*\]?[^\n]*',
+                                         "", reply_text, flags=re.IGNORECASE).strip()
+                        reply_text = cleaned or (
+                            "Xin lỗi, mình chưa lấy được dữ liệu cho câu này, "
+                            "bạn thử lại sau chút nhé 🙏")
 
                 if reply_text is None:
                     print(f"❌ Toàn bộ chuỗi dự phòng AI đều lỗi. Lỗi cuối: {last_error}")

@@ -14,6 +14,24 @@ class ChatLogger(commands.Cog):
     def cog_unload(self):
         self.cleanup_old_messages.cancel()
 
+    def _channel_rows(self, channel):
+        """Rows upsert cho 1 channel (thread → kèm cả kênh cha để bot nhận diện forum)."""
+        rows = [{
+            "id": str(channel.id),
+            "guild_id": str(channel.guild.id),
+            "name": getattr(channel, "name", "unknown"),
+            "type": str(getattr(channel, "type", "text")),
+        }]
+        parent = getattr(channel, "parent", None)
+        if parent is not None:
+            rows.append({
+                "id": str(parent.id),
+                "guild_id": str(parent.guild.id),
+                "name": getattr(parent, "name", "unknown"),
+                "type": str(getattr(parent, "type", "text")),
+            })
+        return rows
+
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
         if message.author.bot:
@@ -45,12 +63,9 @@ class ChatLogger(commands.Cog):
                         return
                     
                     # Upsert Discord Channels (to ensure FK is valid)
-                    _, err2 = execute(lambda c: c.table("discord_channels").upsert({
-                        "id": channel_id,
-                        "guild_id": guild_id,
-                        "name": getattr(message.channel, "name", "unknown"),
-                        "type": str(getattr(message.channel, "type", "text"))
-                    }, on_conflict="id"))
+                    # Thread trong forum → upsert cả kênh cha (forum) để bot nhận diện
+                    _, err2 = execute(lambda c: c.table("discord_channels").upsert(
+                        self._channel_rows(message.channel), on_conflict="id"))
                     if err2:
                         print(f"Lỗi Upsert Channel: {err2}")
                         return
@@ -118,29 +133,55 @@ class ChatLogger(commands.Cog):
         self.bot.loop.create_task(self._backfill_guild_history(guild))
 
     async def _backfill_guild_history(self, guild):
-        """Quét lịch sử các kênh text bot đọc được, upsert vào chat_history.
+        """Quét lịch sử các kênh text + forum threads bot đọc được, upsert vào chat_history.
 
         Chạy 1 lần mỗi phiên. Upsert theo id nên chạy lại vẫn an toàn (không trùng).
         Giới hạn 1000 tin/kênh + throttle 1s để tránh 429. Đồng thời upsert
         discord_channels để bot nhận diện được tên kênh khi tóm tắt.
+        Forum channels: quét cả thread đang mở lẫn thread archive.
         """
-        print("🔄 [backfill] Bắt đầu nạp lịch sử các kênh...")
+        print("🔄 [backfill] Bắt đầu nạp lịch sử các kênh (text + forum threads)...")
         total = 0
         chan_ok = 0
+
+        # ── Gom targets: text channels + forum channels + threads ──
+        targets = []  # list[channel|thread]
+        for channel in guild.text_channels:
+            perms = channel.permissions_for(guild.me) if guild.me else None
+            if perms and perms.read_message_history:
+                targets.append(channel)
+        for forum in getattr(guild, "forums", []):
+            perms = forum.permissions_for(guild.me) if guild.me else None
+            if not perms or not perms.read_message_history:
+                continue
+            # Đảm bảo forum channel có mặt trong discord_channels (nhận diện apply_stats...)
+            _, e0 = await asyncio.to_thread(execute, lambda c, f=forum: c.table(
+                "discord_channels").upsert({
+                    "id": str(f.id),
+                    "guild_id": str(guild.id),
+                    "name": getattr(f, "name", "unknown"),
+                    "type": "forum",
+                }, on_conflict="id"))
+            if e0:
+                print(f"[backfill] Lỗi upsert forum {forum.name}: {e0}")
+            # Thread đang mở + archive (tối đa 100 thread archive/forum)
+            for thread in list(forum.threads):
+                targets.append(thread)
+            try:
+                async for thread in forum.archived_threads(limit=100):
+                    targets.append(thread)
+            except discord.errors.Forbidden:
+                pass
+            except Exception as e:
+                print(f"[backfill] Lỗi lấy archived threads {forum.name}: {e}")
+
         try:
-            for channel in guild.text_channels:
-                perms = channel.permissions_for(guild.me) if guild.me else None
-                if not perms or not perms.read_message_history:
-                    continue
-                # Đảm bảo channel có mặt trong discord_channels (nhận diện tên kênh)
+            for channel in targets:
+                # Đảm bảo channel/thread có mặt trong discord_channels (nhận diện tên kênh)
                 # QUAN TRỌNG: bọc execute() trong to_thread để KHÔNG block event loop
                 # (DB call đồng bộ gây treo loop → watchdog kill bot, như đã gặp).
-                _, e2 = await asyncio.to_thread(execute, lambda c: c.table("discord_channels").upsert({
-                    "id": str(channel.id),
-                    "guild_id": str(guild.id),
-                    "name": getattr(channel, "name", "unknown"),
-                    "type": str(getattr(channel, "type", "text")),
-                }, on_conflict="id"))
+                _, e2 = await asyncio.to_thread(execute, lambda c, ch=channel: c.table(
+                    "discord_channels").upsert(self._channel_rows(ch), on_conflict="id"))
                 if e2:
                     print(f"[backfill] Lỗi upsert discord_channels {channel.name}: {e2}")
                 try:
@@ -184,7 +225,7 @@ class ChatLogger(commands.Cog):
                     print(f"[backfill] Lỗi HTTP {channel.name}: {e}")
                 except Exception as e:
                     print(f"[backfill] Lỗi {channel.name}: {e}")
-            print(f"🎉 [backfill] Xong: {chan_ok} kênh, {total} tin nhắn.")
+            print(f"🎉 [backfill] Xong: {chan_ok} kênh/thread, {total} tin nhắn.")
         except Exception as e:
             print(f"❌ [backfill] Lỗi tổng: {e}")
 
