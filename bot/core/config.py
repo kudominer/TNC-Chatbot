@@ -33,3 +33,8 @@ DATA_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STORAGE_DIR = os.path.join(DATA_DIR, "Storage")
 
 BOT_SESSION_ID = random.randint(1000, 9999)
+
+# Cấu hình tùy chọn cho khu vực thử nghiệm TNC LAB (Activity, Linked Roles, OG Card PNG)
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+DASHBOARD_URL = os.getenv("DASHBOARD_URL", "").strip().rstrip("/")
+DISCORD_CLIENT_ID = os.getenv("DISCORD_CLIENT_ID", "").strip()

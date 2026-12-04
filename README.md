@@ -11,6 +11,7 @@ AI Chatbot cho guild Discord TNC (Albion Online). Tách từ repo chính [Bot_Al
 - **Auto item lookup** — Trả lời câu hỏi về item Albion
 - **Wiki search** — DuckDuckGo search Albion Wiki
 - **Learning/Memory** — `/remember`, `/teach`, `/recall`
+- **TNC LAB (Preview Sandbox)** — `/tnclab setup|post_v2|post_activity|post_linked_roles|cleanup` (3 kênh ẩn cho Officer thử nghiệm Components V2 + OG PNG, Discord Activity Mini-App và Linked Roles — chỉ đọc SP, cô lập hoàn toàn)
 
 ## Deploy
 

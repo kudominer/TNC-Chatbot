@@ -48,6 +48,7 @@ EXTENSIONS = [
     "cogs.wiki",
     "cogs.member_tracker",
     "cogs.weekly_report",
+    "cogs.wow_lab",
 ]
 
 
