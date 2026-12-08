@@ -1,18 +1,41 @@
+import math
 import os
 import time
 import threading
 import urllib.request
 from threading import Thread
 
-from flask import Flask
+from flask import Flask, jsonify
 
 from .config import BOT_SESSION_ID
 
 # ==============================================================================
-# WEB SERVER FLASK (TREO BOT ONLINE TRÊN RENDER)
+# WEB SERVER FLASK (TREO BOT ONLINE TRÊN RENDER + HEALTH CHECK + SELF-PING)
 # ==============================================================================
 app = Flask("")
 bot_instance = None
+
+_STARTED_AT = time.monotonic()
+_server_thread = None
+_self_ping_thread = None
+_self_ping_stop = threading.Event()
+_state_lock = threading.Lock()
+
+SELF_PING_INTERVAL = 240  # giây (4 phút)
+SELF_PING_TIMEOUT = 10    # giây
+
+
+def _resolve_self_ping_url() -> str | None:
+    explicit = os.getenv("SELF_PING_URL", "").strip()
+    if explicit:
+        return explicit
+    external_url = os.getenv("RENDER_EXTERNAL_URL", "").strip()
+    if external_url:
+        return f"{external_url.rstrip('/')}/health"
+    hostname = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip()
+    if hostname:
+        return f"https://{hostname}/health"
+    return None
 
 
 @app.route("/")
@@ -31,13 +54,37 @@ def home():
     return f"🛡️ {bot_name} Chatbot v1.0 [AI Chat] Live! ID: {BOT_SESSION_ID}"
 
 
-@app.route("/health")
+@app.route("/health", methods=["GET", "HEAD"])
 def health():
-    return "ok", 200
+    ready = False
+    latency_ms = None
+    if bot_instance is not None:
+        try:
+            ready = bool(bot_instance.is_ready())
+        except Exception:
+            ready = False
+        try:
+            lat = bot_instance.latency
+            if isinstance(lat, (int, float)) and math.isfinite(lat):
+                latency_ms = round(lat * 1000)
+        except Exception:
+            latency_ms = None
+
+    payload = {
+        "status": "ok",
+        "ready": ready,
+        "latency_ms": latency_ms,
+        "uptime_s": round(time.monotonic() - _STARTED_AT, 1),
+        "session_id": BOT_SESSION_ID,
+    }
+    resp = jsonify(payload)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp, 200
 
 
 def _run():
-    app.run(host="0.0.0.0", port=5000)
+    port = int(os.getenv("PORT", "5000"))
+    app.run(host="0.0.0.0", port=port, threaded=True, use_reloader=False)
 
 
 @app.route("/api/webhook/reload", methods=["POST"])
@@ -55,29 +102,34 @@ def webhook_reload():
 # ==============================================================================
 # SELF-PING — giữ Render free tier không sleep (mỗi 4 phút)
 # ==============================================================================
-def _self_ping():
+def _self_ping(stop_event: threading.Event | None = None, interval: float = SELF_PING_INTERVAL):
     """Gửi GET request đến chính nó mỗi 4 phút để Render không sleep."""
-    hostname = os.getenv("RENDER_EXTERNAL_HOSTNAME")
-    if not hostname:
+    url = _resolve_self_ping_url()
+    if not url:
         return  # Chạy local thì không cần ping
-    url = f"https://{hostname}/health"
-    print(f"🔄 Self-ping enabled: {url} mỗi 4 phút")
-    while True:
-        time.sleep(240)  # 4 phút
+    stopper = stop_event or _self_ping_stop
+    print(f"🔄 [KeepAlive] Self-ping enabled: {url} mỗi {int(interval)}s")
+    while not stopper.wait(interval):
         try:
-            req = urllib.request.Request(url, method="GET")
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                print(f"🏓 Self-ping OK ({resp.status})")
+            req = urllib.request.Request(
+                url,
+                method="GET",
+                headers={"User-Agent": "TNC-Chatbot-SelfPing/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=SELF_PING_TIMEOUT):
+                pass
         except Exception as e:
-            print(f"⚠️ Self-ping failed: {e}")
+            print(f"⚠️ [KeepAlive] Self-ping failed ({url}): {e}")
 
 
 def keep_alive(bot=None):
-    global bot_instance
+    global bot_instance, _server_thread, _self_ping_thread
     bot_instance = bot
-    # QUAN TRỌNG: Flask thread KHÔNG được daemon=True
-    # Trên Render, nếu bot.run() crash, daemon thread sẽ bị kill theo
-    # → Flask die → process exit → bot offline vĩnh viễn
-    Thread(target=_run).start()
-    # Self-ping thread IS daemon (chỉ cần giữ awake, không cần giữ process)
-    threading.Thread(target=_self_ping, daemon=True).start()
+    with _state_lock:
+        if _server_thread is None or not _server_thread.is_alive():
+            _server_thread = Thread(target=_run, name="flask-keepalive", daemon=True)
+            _server_thread.start()
+        if _self_ping_thread is None or not _self_ping_thread.is_alive():
+            _self_ping_stop.clear()
+            _self_ping_thread = threading.Thread(target=_self_ping, name="render-self-ping", daemon=True)
+            _self_ping_thread.start()

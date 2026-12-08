@@ -1,7 +1,9 @@
+import math
 import os
 import sys
 import signal
 import threading
+import time
 import traceback
 
 print(f"🚀 [STARTUP] bot/main.py loaded. Python {sys.version}")
@@ -19,6 +21,7 @@ boot_log(f"Process start — Python {sys.version.split()[0]}, pid={os.getpid()}"
 
 try:
     import discord
+    from discord import app_commands
     from discord.ext import commands
     boot_log("discord.py imported OK")
 except Exception as e:
@@ -97,49 +100,111 @@ GATEWAY_DEAD_THRESHOLD = 180  # giây
 _watchdog_stop = threading.Event()
 
 
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    if isinstance(error, app_commands.CommandOnCooldown):
+        msg = f"⏳ Lệnh đang hồi chiêu, vui lòng thử lại sau `{error.retry_after:.1f}s`."
+    elif isinstance(error, app_commands.MissingPermissions):
+        msg = "❌ Bạn không có đủ quyền để dùng lệnh này."
+    elif isinstance(error, app_commands.CheckFailure):
+        msg = "❌ Bạn không đáp ứng điều kiện sử dụng lệnh này."
+    else:
+        original = getattr(error, "original", error)
+        cmd_name = getattr(getattr(interaction, "command", None), "qualified_name", "unknown")
+        print(f"❌ [AppCommandError] /{cmd_name}: {type(original).__name__}: {original}")
+        traceback.print_exception(type(original), original, original.__traceback__)
+        msg = "⚠️ Đã xảy ra lỗi khi xử lý lệnh. Vui lòng thử lại sau giây lát."
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+    except Exception:
+        pass
+
+
 @bot.event
 async def on_disconnect():
-    print("⚠️ [Watchdog] Mất kết nối gateway Discord. Bắt đầu đếm ngược tự restart...")
+    if getattr(bot, "_gateway_disconnected_since", None) is None:
+        bot._gateway_disconnected_since = time.monotonic()
+        print("⚠️ [Watchdog] Mất kết nối gateway Discord. Bắt đầu đếm ngược tự restart...")
 
 
 @bot.event
-async def on_resume():
-    print("✅ [Watchdog] Đã kết nối lại gateway. Hủy đếm ngược.")
+async def on_connect():
+    if getattr(bot, "_gateway_disconnected_since", None) is not None:
+        bot._gateway_disconnected_since = None
+        print("✅ [Watchdog] Đã kết nối lại gateway (connect). Hủy đếm ngược.")
+
+
+@bot.event
+async def on_resumed():
+    bot._gateway_disconnected_since = None
+    print("✅ [Watchdog] Đã kết nối lại gateway (resumed). Hủy đếm ngược.")
+
+
+def _trigger_restart(reason: str) -> None:
+    print(f"🔥 [Watchdog] {reason} — TỰ ĐỘNG RESTART!", flush=True)
+    def _force_exit():
+        time.sleep(10)
+        os._exit(1)
+    threading.Thread(target=_force_exit, name="watchdog-force-exit", daemon=True).start()
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+def _is_gateway_unhealthy(target_bot) -> bool:
+    if getattr(target_bot, "_gateway_disconnected_since", None) is not None:
+        return True
+    try:
+        if not target_bot.is_ready():
+            return True
+    except Exception:
+        return True
+    try:
+        lat = target_bot.latency
+        if not isinstance(lat, (int, float)) or not math.isfinite(lat):
+            return True
+    except Exception:
+        return True
+    return False
 
 
 def _gateway_watchdog_thread():
-    """Watchdog chạy ở OS thread RIÊNG — không phụ thuộc event loop.
-
-    Phiên bản cũ chạy trên event loop, nên khi loop bị block bởi lệnh
-    mạng đồng bộ treo (Supabase không timeout), chính watchdog cũng chết
-    theo → bot ngưng rep vĩnh viễn trong khi Flask vẫn trả lời 200.
-    Thread này đo "nhịp" của event loop qua callback call_soon_threadsafe:
-    nếu loop không xử lý callback trong GATEWAY_DEAD_THRESHOLD giây,
-    coi như loop đã treo → kill process để Render restart.
-    """
-    import time as _time
-
-    heartbeat_tick = {"t": None}
+    """Watchdog chạy ở OS thread RIÊNG — kiểm tra cả Event Loop lẫn Discord Gateway."""
+    heartbeat_tick = {"t": time.monotonic()}
+    gw_dead_since = None
 
     def _tick():
-        heartbeat_tick["t"] = _time.monotonic()
+        heartbeat_tick["t"] = time.monotonic()
 
     while not _watchdog_stop.is_set():
         try:
+            if bot.is_closed():
+                break
             bot.loop.call_soon_threadsafe(_tick)
         except RuntimeError:
             break  # loop đã đóng
-        _time.sleep(15)
-        last = heartbeat_tick["t"]
-        if last is not None and (_time.monotonic() - last) > GATEWAY_DEAD_THRESHOLD:
-            print(f"🔥 [Watchdog] Event loop treo quá {GATEWAY_DEAD_THRESHOLD}s "
-                  f"— TỰ ĐỘNG RESTART!")
-            os.kill(os.getpid(), signal.SIGTERM)
+        if _watchdog_stop.wait(15):
+            break
+        now = time.monotonic()
+        lag = now - heartbeat_tick["t"]
+        if lag >= GATEWAY_DEAD_THRESHOLD:
+            _trigger_restart(f"Event loop treo {lag:.0f}s")
             return
+        if _is_gateway_unhealthy(bot):
+            if gw_dead_since is None:
+                gw_dead_since = getattr(bot, "_gateway_disconnected_since", None) or now
+            dead_for = now - gw_dead_since
+            if dead_for >= GATEWAY_DEAD_THRESHOLD:
+                _trigger_restart(f"Gateway Discord mất kết nối {dead_for:.0f}s")
+                return
+        else:
+            gw_dead_since = None
 
 
 @bot.event
 async def on_ready():
+    bot._gateway_disconnected_since = None
     boot_log(f"on_ready — {bot.user} SẴN SÀNG, gateway hoạt động")
     print(f"✅ Chatbot đã hoạt động: {bot.user} | ID: {bot.user.id}")
     bot_name = os.getenv("BOT_NAME", "NDZ")
