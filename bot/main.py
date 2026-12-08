@@ -1,3 +1,7 @@
+import asyncio
+from datetime import datetime, timezone
+import hashlib
+import json
 import math
 import os
 import sys
@@ -34,6 +38,7 @@ try:
     from core.webserver import keep_alive
     from core.system_logger import SystemLogger
     from core.heartbeat import start as start_heartbeat
+    from core.storage import load_json, save_json
     boot_log("core.* imported OK")
 except Exception as e:
     boot_log(f"Failed to import core: {e}", "ERROR")
@@ -55,12 +60,75 @@ EXTENSIONS = [
 ]
 
 
+COMMAND_SYNC_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "Storage",
+    "tnc_chatbot_command_sync_v1.json",
+)
+STALE_COMPONENT_GRACE_SECONDS = 1.8
+
+
+def _compute_command_signature(tree: app_commands.CommandTree, guild: discord.Object) -> tuple[str, int]:
+    commands_list = tree.get_commands(guild=guild)
+    serialized = []
+    for cmd in commands_list:
+        try:
+            serialized.append(cmd.to_dict(tree))
+        except TypeError:
+            serialized.append(cmd.to_dict())
+    serialized.sort(key=lambda item: (str(item.get("type", "")), str(item.get("name", ""))))
+    raw = json.dumps(serialized, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest(), len(commands_list)
+
+
+async def _sync_commands_if_needed(target_bot: commands.Bot, guild: discord.Object) -> bool:
+    force_sync = os.getenv("FORCE_COMMAND_SYNC", "").strip().lower() in ("1", "true", "yes")
+    signature, cmd_count = _compute_command_signature(target_bot.tree, guild)
+
+    if not force_sync:
+        try:
+            cached = await asyncio.to_thread(load_json, COMMAND_SYNC_FILE, dict)
+            if (
+                isinstance(cached, dict)
+                and str(cached.get("guild_id")) == str(guild.id)
+                and cached.get("signature") == signature
+            ):
+                print(f"⚡ Slash commands không đổi ({cmd_count} lệnh) — bỏ qua tree.sync.")
+                return False
+        except Exception as exc:
+            print(f"⚠️ Không đọc được cache chữ ký slash commands ({exc}) — sẽ sync bình thường.")
+
+    synced = await target_bot.tree.sync(guild=guild)
+    print(f"✅ Đã sync {len(synced)} slash commands vào guild!")
+    try:
+        await asyncio.to_thread(
+            save_json,
+            {
+                "guild_id": str(guild.id),
+                "signature": signature,
+                "count": len(synced),
+                "synced_at": datetime.now(timezone.utc).isoformat(),
+            },
+            COMMAND_SYNC_FILE,
+        )
+    except Exception as exc:
+        print(f"⚠️ Không lưu được cache chữ ký slash commands: {exc}")
+    return True
+
+
 class TNCChatbot(commands.Bot):
     _watchdog_started: bool = False
 
     def __init__(self):
         intents = discord.Intents.all()
         super().__init__(command_prefix=["!", "."], intents=intents, help_command=None)
+        self._gateway_disconnected_since: float | None = None
+        self._health_metrics: dict = {
+            "loop_lag_s": 0.0,
+            "rx_age_s": None,
+            "healthy": False,
+            "soft_heals": 0,
+        }
 
     async def setup_hook(self):
         boot_log("setup_hook bắt đầu — Discord login THÀNH CÔNG")
@@ -78,8 +146,7 @@ class TNCChatbot(commands.Bot):
         guild = discord.Object(id=GUILD_ID)
         self.tree.copy_global_to(guild=guild)
         try:
-            synced = await self.tree.sync(guild=guild)
-            print(f"✅ Đã sync {len(synced)} slash commands vào guild!")
+            await _sync_commands_if_needed(self, guild)
         except Exception as e:
             # Sync fail (thường do rate-limit khi deploy liên tục) không được
             # giết bot — lệnh cũ trong guild vẫn hoạt động.
@@ -93,9 +160,10 @@ bot = TNCChatbot()
 
 
 # ==============================================================================
-# WATCHDOG — TỰ ĐỘNG RESTART NẾU GATEWAY CHẾT QUÁ LÂU
+# WATCHDOG 3 TẦNG + PHỤC HỒI 2 NẤC — TỰ ĐỘNG RESTART NẾU GATEWAY CHẾT QUÁ LÂU
 # ==============================================================================
-GATEWAY_DEAD_THRESHOLD = 180  # giây
+GATEWAY_DEAD_THRESHOLD = 180          # giây — Nấc 1: Soft Heal (hoặc restart nếu treo loop)
+GATEWAY_HARD_RESTART_THRESHOLD = 300  # giây — Nấc 2: Hard Restart nếu Soft Heal không cứu được
 
 _watchdog_stop = threading.Event()
 
@@ -123,11 +191,35 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
         pass
 
 
+async def _handle_stale_component(
+    interaction: discord.Interaction,
+    grace_seconds: float = STALE_COMPONENT_GRACE_SECONDS,
+) -> bool:
+    await asyncio.sleep(grace_seconds)
+    try:
+        if interaction.response.is_done():
+            return False
+        await interaction.response.send_message(
+            "⏳ Nút hoặc bảng tương tác này đã cũ/hết hạn sau lần cập nhật bot. "
+            "Vui lòng dùng bảng mới nhất hoặc gọi lại lệnh tương ứng.",
+            ephemeral=True,
+        )
+        return True
+    except Exception:
+        return False
+
+
+@bot.event
+async def on_interaction(interaction: discord.Interaction):
+    if interaction.type == discord.InteractionType.component:
+        asyncio.create_task(_handle_stale_component(interaction))
+
+
 @bot.event
 async def on_disconnect():
     if getattr(bot, "_gateway_disconnected_since", None) is None:
         bot._gateway_disconnected_since = time.monotonic()
-        print("⚠️ [Watchdog] Mất kết nối gateway Discord. Bắt đầu đếm ngược tự restart...")
+        print("⚠️ [Watchdog] Mất kết nối gateway Discord. Bắt đầu đếm ngược tự phục hồi...")
 
 
 @bot.event
@@ -152,7 +244,41 @@ def _trigger_restart(reason: str) -> None:
     os.kill(os.getpid(), signal.SIGTERM)
 
 
-def _is_gateway_unhealthy(target_bot) -> bool:
+def _get_socket_rx_age(target_bot) -> float | None:
+    ws = getattr(target_bot, "ws", None)
+    ka = getattr(ws, "_keep_alive", None) if ws is not None else None
+    if ka is None:
+        return None
+    timestamps = [
+        val
+        for val in (getattr(ka, "_last_recv", None), getattr(ka, "_last_ack", None))
+        if isinstance(val, (int, float)) and math.isfinite(val)
+    ]
+    if not timestamps:
+        return None
+    return max(0.0, time.perf_counter() - max(timestamps))
+
+
+def _attempt_soft_heal(target_bot) -> bool:
+    ws = getattr(target_bot, "ws", None)
+    loop = getattr(target_bot, "loop", None)
+    if ws is None or loop is None or not hasattr(ws, "close"):
+        return False
+    try:
+        print("🩺 [Watchdog] Thử Soft Heal (đóng & nối lại WebSocket Discord)...", flush=True)
+        asyncio.run_coroutine_threadsafe(ws.close(code=4000), loop)
+        return True
+    except Exception as exc:
+        print(f"⚠️ [Watchdog] Soft Heal không thực hiện được: {exc}", flush=True)
+        return False
+
+
+def _is_gateway_unhealthy(
+    target_bot,
+    *,
+    rx_age_s: float | None = None,
+    dead_threshold: float = GATEWAY_DEAD_THRESHOLD,
+) -> bool:
     if getattr(target_bot, "_gateway_disconnected_since", None) is not None:
         return True
     try:
@@ -166,13 +292,20 @@ def _is_gateway_unhealthy(target_bot) -> bool:
             return True
     except Exception:
         return True
+    if rx_age_s is not None and rx_age_s >= dead_threshold:
+        return True
     return False
 
 
 def _gateway_watchdog_thread():
-    """Watchdog chạy ở OS thread RIÊNG — kiểm tra cả Event Loop lẫn Discord Gateway."""
+    """Watchdog 3 tầng chạy ở OS thread RIÊNG — tự chữa lành 2 nấc (Soft Heal → Hard Restart)."""
     heartbeat_tick = {"t": time.monotonic()}
     gw_dead_since = None
+    soft_heal_attempted = False
+    metrics = getattr(bot, "_health_metrics", None)
+    if not isinstance(metrics, dict):
+        metrics = {"loop_lag_s": 0.0, "rx_age_s": None, "healthy": False, "soft_heals": 0}
+        bot._health_metrics = metrics
 
     def _tick():
         heartbeat_tick["t"] = time.monotonic()
@@ -187,24 +320,41 @@ def _gateway_watchdog_thread():
         if _watchdog_stop.wait(15):
             break
         now = time.monotonic()
-        lag = now - heartbeat_tick["t"]
+        lag = max(0.0, now - heartbeat_tick["t"])
+        rx_age = _get_socket_rx_age(bot)
+        unhealthy = _is_gateway_unhealthy(bot, rx_age_s=rx_age, dead_threshold=GATEWAY_DEAD_THRESHOLD)
+
+        metrics["loop_lag_s"] = round(lag, 2)
+        metrics["rx_age_s"] = round(rx_age, 1) if rx_age is not None else None
+        metrics["healthy"] = (not unhealthy) and (lag < 60.0)
+
         if lag >= GATEWAY_DEAD_THRESHOLD:
             _trigger_restart(f"Event loop treo {lag:.0f}s")
             return
-        if _is_gateway_unhealthy(bot):
+        if unhealthy:
             if gw_dead_since is None:
-                gw_dead_since = getattr(bot, "_gateway_disconnected_since", None) or now
+                if rx_age is not None and rx_age >= GATEWAY_DEAD_THRESHOLD:
+                    gw_dead_since = now - rx_age
+                else:
+                    gw_dead_since = getattr(bot, "_gateway_disconnected_since", None) or now
             dead_for = now - gw_dead_since
-            if dead_for >= GATEWAY_DEAD_THRESHOLD:
+            if dead_for >= GATEWAY_DEAD_THRESHOLD and not soft_heal_attempted:
+                soft_heal_attempted = True
+                if _attempt_soft_heal(bot):
+                    metrics["soft_heals"] = int(metrics.get("soft_heals", 0)) + 1
+                    continue
+            if dead_for >= GATEWAY_HARD_RESTART_THRESHOLD:
                 _trigger_restart(f"Gateway Discord mất kết nối {dead_for:.0f}s")
                 return
         else:
             gw_dead_since = None
+            soft_heal_attempted = False
 
 
 @bot.event
 async def on_ready():
     bot._gateway_disconnected_since = None
+    bot._health_metrics["healthy"] = True
     boot_log(f"on_ready — {bot.user} SẴN SÀNG, gateway hoạt động")
     print(f"✅ Chatbot đã hoạt động: {bot.user} | ID: {bot.user.id}")
     bot_name = os.getenv("BOT_NAME", "NDZ")

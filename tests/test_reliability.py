@@ -71,3 +71,25 @@ def test_chatbot_db_isolates_clients_per_thread(monkeypatch):
         f2 = pool.submit(worker)
         assert f1.result(timeout=2) is not f2.result(timeout=2)
     assert len(created) == 2
+
+
+def test_chatbot_health_and_watchdog_detect_half_open_zombie(monkeypatch):
+    import time
+
+    now_pc = time.perf_counter()
+    zombie_bot = SimpleNamespace(
+        is_ready=lambda: True,
+        latency=0.1,
+        _gateway_disconnected_since=None,
+        _health_metrics={"loop_lag_s": 0.01, "soft_heals": 0},
+        ws=SimpleNamespace(_keep_alive=SimpleNamespace(_last_recv=now_pc - 220.0, _last_ack=now_pc - 220.0)),
+    )
+    rx_age = bot_main._get_socket_rx_age(zombie_bot)
+    assert rx_age is not None and rx_age >= 219.0
+    assert bot_main._is_gateway_unhealthy(zombie_bot, rx_age_s=rx_age) is True
+
+    monkeypatch.setattr(webserver, "bot_instance", zombie_bot)
+    data = webserver.app.test_client().get("/health").get_json()
+    assert data["ready"] is True
+    assert data["healthy"] is False
+    assert data["rx_age_s"] >= 219.0

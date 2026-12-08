@@ -54,10 +54,30 @@ def home():
     return f"🛡️ {bot_name} Chatbot v1.0 [AI Chat] Live! ID: {BOT_SESSION_ID}"
 
 
+def _read_rx_age_s(target_bot) -> float | None:
+    ws = getattr(target_bot, "ws", None)
+    ka = getattr(ws, "_keep_alive", None) if ws is not None else None
+    if ka is None:
+        return None
+    timestamps = [
+        val
+        for val in (getattr(ka, "_last_recv", None), getattr(ka, "_last_ack", None))
+        if isinstance(val, (int, float)) and math.isfinite(val)
+    ]
+    if not timestamps:
+        return None
+    return round(max(0.0, time.perf_counter() - max(timestamps)), 1)
+
+
 @app.route("/health", methods=["GET", "HEAD"])
 def health():
     ready = False
     latency_ms = None
+    rx_age_s = None
+    loop_lag_s = 0.0
+    soft_heals = 0
+    disconnected = False
+
     if bot_instance is not None:
         try:
             ready = bool(bot_instance.is_ready())
@@ -70,10 +90,35 @@ def health():
         except Exception:
             latency_ms = None
 
+        disconnected = getattr(bot_instance, "_gateway_disconnected_since", None) is not None
+        metrics = getattr(bot_instance, "_health_metrics", None)
+        if isinstance(metrics, dict):
+            if isinstance(metrics.get("loop_lag_s"), (int, float)):
+                loop_lag_s = round(float(metrics["loop_lag_s"]), 2)
+            soft_heals = int(metrics.get("soft_heals", 0) or 0)
+            if isinstance(metrics.get("rx_age_s"), (int, float)):
+                rx_age_s = round(float(metrics["rx_age_s"]), 1)
+
+        live_rx = _read_rx_age_s(bot_instance)
+        if live_rx is not None:
+            rx_age_s = live_rx
+
+    healthy = (
+        ready
+        and (not disconnected)
+        and (latency_ms is not None)
+        and (loop_lag_s < 60.0)
+        and (rx_age_s is None or rx_age_s < 180.0)
+    )
+
     payload = {
         "status": "ok",
+        "healthy": healthy,
         "ready": ready,
         "latency_ms": latency_ms,
+        "rx_age_s": rx_age_s,
+        "loop_lag_s": loop_lag_s,
+        "soft_heals": soft_heals,
         "uptime_s": round(time.monotonic() - _STARTED_AT, 1),
         "session_id": BOT_SESSION_ID,
     }
